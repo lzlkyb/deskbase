@@ -22,8 +22,10 @@ pub async fn save_config(
     state: tauri::State<'_, Arc<AppState>>,
     config: AppConfig,
 ) -> Result<(), String> {
+    // 串行提交，避免两次保存的内存顺序和文件顺序相反。
+    let mut current = state.config.write().await;
     crate::config::save_config(&state.config_dir, &config)?;
-    *state.config.write().await = config;
+    *current = config;
     Ok(())
 }
 
@@ -37,8 +39,7 @@ pub fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
 }
 
 /// 设置开机自启。返回**最终生效状态**（而非 `()`）：
-/// 前端 toggle 是乐观置值的，失败时要靠返回值区分「成功但无返回值」与「失败」
-/// 才能回滚——`invokeOrToast` 对 `Result<()>` 命令无从判断（成功也是 undefined）。
+/// 插件写入后的读回结果可能与请求不同，界面和本地配置都以系统为准。
 #[tauri::command]
 pub fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
     use tauri_plugin_autostart::ManagerExt;
@@ -58,8 +59,19 @@ pub fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, Strin
 #[tauri::command]
 pub fn install_dir() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("定位可执行文件失败: {e}"))?;
-    let dir = exe.parent().ok_or_else(|| "无法解析安装目录".to_string())?;
-    Ok(dir.to_string_lossy().to_string())
+    Ok(install_location(&exe)?.to_string_lossy().into_owned())
+}
+
+fn install_location(exe: &std::path::Path) -> Result<&std::path::Path, String> {
+    let dir = exe.parent().ok_or("无法解析安装目录")?;
+    if dir.ends_with("Contents/MacOS") {
+        if let Some(bundle) = dir.parent().and_then(|p| p.parent()) {
+            if bundle.extension().is_some_and(|ext| ext == "app") {
+                return Ok(bundle);
+            }
+        }
+    }
+    Ok(dir)
 }
 
 /// 应用信息（版本 / 平台）。版本取 Cargo.toml 真源（env! 编译期常量）。
@@ -76,14 +88,75 @@ pub fn get_app_info() -> Result<serde_json::Value, String> {
 #[tauri::command]
 pub fn reveal_install_dir(app: tauri::AppHandle) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    let dir = std::env::current_exe()
-        .map_err(|e| format!("定位可执行文件失败: {e}"))?
-        .parent()
-        .ok_or_else(|| "无法解析安装目录".to_string())?
-        .to_path_buf();
+    let dir = install_dir()?;
+    #[cfg(target_os = "macos")]
+    if dir.ends_with(".app") {
+        return app
+            .opener()
+            .reveal_item_in_dir(&dir)
+            .map_err(|e| e.to_string());
+    }
     app.opener()
-        .open_path(dir.to_string_lossy(), None::<&str>)
+        .open_path(dir, None::<&str>)
         .map_err(|e| format!("打开目录失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn create_desktop_shortcut(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("仅 Windows 支持桌面快捷方式".into())
+    }
+    #[cfg(windows)]
+    tauri::async_runtime::spawn_blocking(move || shortcut(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(windows)]
+fn shortcut(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    use windows::{
+        core::{Interface, HSTRING},
+        Win32::{
+            System::Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+            },
+            UI::Shell::{IShellLinkW, ShellLink},
+        },
+    };
+    let desktop = app.path().desktop_dir().map_err(|e| e.to_string())?;
+    let name = format!("{}.lnk", crate::branding::APP_DISPLAY_NAME);
+    let target = desktop.join(name);
+    if target.parent() != Some(desktop.as_path()) || target.exists() {
+        return Err("桌面已有同名文件或应用名称无效".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // 先保存到同目录临时文件，再以不覆盖方式落盘，避免并发创建时误写已有快捷方式。
+    let tmp = tempfile::Builder::new()
+        .suffix(".lnk")
+        .tempfile_in(&desktop)
+        .map_err(|e| e.to_string())?
+        .into_temp_path();
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|e| e.to_string())?;
+        let result = (|| -> windows::core::Result<()> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(&HSTRING::from(exe.as_os_str()))?;
+            if let Some(dir) = exe.parent() {
+                link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
+            }
+            let file: IPersistFile = link.cast()?;
+            file.Save(&HSTRING::from(tmp.as_os_str()), true)
+        })();
+        CoUninitialize();
+        result.map_err(|e| e.to_string())?;
+    }
+    tmp.persist_noclobber(target).map_err(|e| e.to_string())
 }
 
 /// 允许 `open_external` 打开的 URL scheme 白名单。
@@ -118,6 +191,22 @@ pub fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bundle_and_plain_install_locations() {
+        use std::path::Path;
+        for (exe, expected) in [
+            (
+                "/Applications/Foo.app/Contents/MacOS/foo",
+                "/Applications/Foo.app",
+            ),
+            ("/bin/foo", "/bin"),
+        ] {
+            assert_eq!(
+                install_location(Path::new(exe)).unwrap(),
+                Path::new(expected)
+            );
+        }
+    }
 
     /// 白名单的**目的**是防任意程序执行：file:// 与各类协议处理程序必须被拒。
     #[test]

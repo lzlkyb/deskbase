@@ -1,9 +1,10 @@
+import { APP_SLUG } from "../../lib/about";
 import { useEffect, useState } from "react";
 import { Icon } from "../ui/icon";
 
 /** 上次「启动时运行的版本」。刻意不复用 `shell_changelog_last_seen`（那个记的是
  *  「用户上次浏览更新历史时的版本」）—— 写回它会顺手清掉侧栏的更新未读红点。 */
-const LAST_RUN_KEY = "shell_last_run_version";
+const LAST_RUN_KEY = APP_SLUG + ".last-run";
 /** 一次性通知，自动隐去；用户也可手动关掉。 */
 const AUTO_HIDE_MS = 9000;
 

@@ -21,6 +21,7 @@
  * 本地手动跑时回退到下面的常量。
  */
 
+import { releasePolicy } from "./update-policy.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,9 +58,6 @@ function fail(msg) {
 function info(msg) {
   console.log(`\x1b[36m[INFO]\x1b[0m ${msg}`);
 }
-function warn(msg) {
-  console.log(`\x1b[33m[WARN]\x1b[0m ${msg}`);
-}
 function success(msg) {
   console.log(`\x1b[32m[OK]\x1b[0m ${msg}`);
 }
@@ -73,7 +71,9 @@ function readArtifact({ dir, pick, label }) {
   const dirPath = path.join(BUNDLE_DIR, dir);
   if (!fs.existsSync(dirPath)) return null;
   const files = fs.readdirSync(dirPath);
-  const pkgFile = files.find(pick);
+  const matches = files.filter(pick);
+  if (matches.length > 1) fail(label + " 存在多个候选产物，请清理旧产物");
+  const [pkgFile] = matches;
   if (!pkgFile) return null;
 
   const sigFile = files.find((f) => f === `${pkgFile}.sig`);
@@ -89,6 +89,8 @@ function readArtifact({ dir, pick, label }) {
     fail(`${sigFile} 内容为空 → 无法为 updater 生成有效签名，终止发布（避免自动更新校验失败）。`);
   }
   const stat = fs.statSync(path.join(dirPath, pkgFile));
+  if (!stat.isFile() || !stat.size) fail(pkgFile + " 不是有效的非空文件");
+  if (dir === "nsis" && stat.size > 15 * 1024 * 1024) fail("NSIS 安装包超过 15 MiB");
   return { fileName: pkgFile, signature, mtimeMs: stat.mtimeMs, size: stat.size };
 }
 
@@ -113,12 +115,12 @@ function findMacArtifact() {
   });
 }
 
-function readVersionFromConf() {
+function readConf() {
   const confPath = path.join(ROOT, "src-tauri", "tauri.conf.json");
   if (!fs.existsSync(confPath)) fail(`找不到 tauri.conf.json: ${confPath}`);
   const conf = JSON.parse(fs.readFileSync(confPath, "utf-8"));
   if (!conf.version) fail("tauri.conf.json 中未找到 version 字段");
-  return conf.version;
+  return conf;
 }
 
 function buildDownloadUrl(tag, fileName) {
@@ -132,20 +134,9 @@ function buildDownloadUrl(tag, fileName) {
 
 function loadMergeBase() {
   if (!MERGE_INTO) return { platforms: {}, version: null };
-  if (!fs.existsSync(MERGE_INTO)) {
-    warn(`UPDATER_MERGE_INTO 指向的文件不存在，本次只写本平台条目：${MERGE_INTO}`);
-    return { platforms: {}, version: null };
-  }
-  try {
-    const base = JSON.parse(fs.readFileSync(MERGE_INTO, "utf-8"));
-    const platforms = base.platforms || {};
-    info(`已从 ${MERGE_INTO} 读入已有平台条目：${Object.keys(platforms).join(", ") || "(空)"}`);
-    return { platforms, version: base.version ?? null };
-  } catch (e) {
-    // 不 fail：对方 job 可能产出了一个损坏文件，不应该拖着本平台一起发不了。
-    warn(`解析 UPDATER_MERGE_INTO 失败，本次只写本平台条目：${e.message}`);
-    return { platforms: {}, version: null };
-  }
+  const base = JSON.parse(fs.readFileSync(MERGE_INTO, "utf-8"));
+  if (!base.version || !base.platforms?.["darwin-aarch64"]) fail("缺少 macOS 平台片段或版本");
+  return { platforms: { "darwin-aarch64": base.platforms["darwin-aarch64"] }, version: base.version };
 }
 
 /**
@@ -178,8 +169,10 @@ function assertArtifactsFresh(artifacts) {
 }
 
 function main() {
-  const version = readVersionFromConf();
+  const conf = readConf();
+  const { version } = conf;
   const tag = process.env.GITHUB_RELEASE_TAG || `v${version}`;
+  if (tag !== "v" + version) fail("发布标签与配置版本不一致");
   const changelogPath = path.join(ROOT, "..", "CHANGELOG.md");
   const notes = buildUpdateNotes(
     process.env.UPDATER_NOTES || `Deskbase v${version}`,
@@ -193,10 +186,6 @@ function main() {
   info(`扫描构建产物: ${BUNDLE_DIR}`);
 
   const merge = loadMergeBase();
-  // 合并基线版本校验（Y11）：base 是上一个版本的 updater.json 时，合并它的 platforms
-  // 条目会产出"新 windows + 旧 mac"的混合 manifest，且 version 字段声明新版本——
-  // macOS 用户下到旧包、版本号还对不上。文件不存在/解析失败已在上方 warn 放行
-  // （对方 job 挂了的场景），但文件存在且版本不同就是拉错了文件，必须 fail。
   if (merge.version && merge.version !== version) {
     fail(
       `UPDATER_MERGE_INTO 的基线版本是 ${merge.version}，与当前版本 ${version} 不一致。\n` +
@@ -238,7 +227,17 @@ function main() {
   // 新鲜度闸（Y11）：在写出 updater.json 之前拦住"旧构建 + 新版本号"的组合。
   assertArtifactsFresh([win, mac].filter(Boolean));
 
+  if (MERGE_INTO && !win) fail("合并清单缺少 Windows 产物");
+  for (const [platform, entry] of Object.entries(platforms)) {
+    if (!entry?.signature?.trim() || new URL(entry.url).protocol !== "https:") {
+      fail(platform + " 的签名或 HTTPS 下载地址无效");
+    }
+  }
+  const policyFile = path.join(ROOT, "release-policy.json");
+  const policy = win && fs.existsSync(policyFile)
+    ? releasePolicy(conf, JSON.parse(fs.readFileSync(policyFile, "utf8"))) : undefined;
   const updaterJson = {
+    policy,
     version,
     notes,
     pub_date: new Date().toISOString(),

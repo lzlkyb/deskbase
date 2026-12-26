@@ -8,8 +8,11 @@
 //! - 新增命令：在子模块写 `#[tauri::command]` → 此处 `mod` + `pub use` →
 //!   `main.rs` 的 `invoke_handler!` 加一行。三处，缺一不可。
 
+mod ui_error;
+pub use ui_error::*;
 mod system;
 mod update;
+mod update_policy;
 
 pub use system::*;
 pub use update::*;

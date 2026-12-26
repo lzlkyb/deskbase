@@ -1,3 +1,10 @@
+import { useSyncExternalStore } from "react";
+import { isWindows, releaseWebviewHint } from "../../lib/platform";
+import { getAppearance, applyAppearance, subscribeAppearance } from "../../lib/appearance";
+import { toggleTheme } from "../../lib/theme";
+import { SettingsChoice } from "../ui/SettingsChoice";
+import { useSystemSettings } from "../../hooks/useSystemSettings";
+import { InstallRow } from "./HomeTab";
 import { useEffect, useState } from "react";
 import { invoke, invokeOrToast } from "../../lib/tauri";
 import { toast } from "../ui/toast";
@@ -8,129 +15,73 @@ import { ToggleRow } from "../ui/ToggleRow";
 import { SettingsRow } from "../ui/SettingsRow";
 import { Button } from "../ui/button";
 
-/**
- * 示例设置页（壳子版）。演示「读配置 → 表单 → 写配置」闭环，
- * 业务把行项换成自家设置即可。
- *
- * 体量红线同样适用：超 300 行 / 8 个 state 前拆件。
- */
-export function SettingsTab({ onChanged }: { onChanged?: () => void }) {
-  const [autostart, setAutostart] = useState(false);
-  const [releaseOnClose, setReleaseOnClose] = useState(true);
+export function SettingsTab({ route, platform, onReadHistory }: {
+  route: { anchor?: string }; platform?: string; onReadHistory: () => void;
+}) {
   const [historyOpen, setHistoryOpen] = useState(false);
-
-  // 挂载拉一次真实配置（get_config 命令，见 commands/system.rs）
-  useEffect(() => {
-    void (async () => {
-      try {
-        const cfg = await invoke<{ autostartEnabled: boolean; releaseWebviewOnClose: boolean }>(
-          "get_config",
-        );
-        setReleaseOnClose(cfg.releaseWebviewOnClose);
-      } catch {
-        // 读失败保持默认值即可，不阻断页面
-      }
-      // 自启开关必须显示**系统真源**（get_autostart 读注册表/LaunchAgent）：
-      // 配置里的 autostartEnabled 只是镜像值——用户在系统设置或安装器里改过自启，
-      // 镜像不会同步，UI 会显示一个与事实不符的状态。
-      const enabled = await invokeOrToast<boolean>("get_autostart", undefined, "读取开机自启状态失败");
-      if (typeof enabled === "boolean") setAutostart(enabled);
-    })();
-  }, []);
-
-  const save = async (patch: Record<string, unknown>) => {
-    // 这里自己管 toast：invokeOrToast 对 Result<()> 命令（save_config 成功也返回
-    // undefined）分不清成败，只能自己 try/catch。保存失败必须让用户知道——
-    // 「改了没生效还不响」是最差的失败形态。
-    try {
-      const cfg = await invoke<{ autostartEnabled: boolean; releaseWebviewOnClose: boolean }>(
-        "get_config",
-      );
-      await invoke("save_config", { config: { ...cfg, ...patch } });
-      onChanged?.();
-    } catch (e) {
-      toast(`保存设置失败：${e instanceof Error ? e.message : String(e)}`, "error");
-    }
+  const [creating, setCreating] = useState(false);
+  const [section, setSection] = useState("general");
+  const appearance = useSyncExternalStore(subscribeAppearance, getAppearance);
+  const { config, save, busy, failed, retry } = useSystemSettings();
+  const go = (id: string) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    setSection(el.closest("[data-group]")?.id ?? id);
+    el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: "nearest" });
   };
+  useEffect(() => {
+    if (route.anchor === "history") setHistoryOpen(true);
+    else if (route.anchor) go(route.anchor);
+  }, [route]);
+  useEffect(() => { if (historyOpen) onReadHistory(); }, [historyOpen, onReadHistory]);
 
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 p-6">
-      <h1 className="text-lg font-medium">设置</h1>
-
-      <Card className="flex flex-col gap-1 p-2">
-        <ToggleRow
-          label="开机自启"
-          sub="登录系统时自动启动（托盘常驻）"
-          checked={autostart}
-          onChange={async (v) => {
-            // 乐观置值 + 失败回滚：set_autostart 返回最终生效状态（Result<bool>），
-            // 拿不到布尔值就是失败了——UI 不能显示一个系统里不存在的状态。
-            setAutostart(v);
-            const finalState = await invokeOrToast<boolean>(
-              "set_autostart",
-              { enabled: v },
-              "设置开机自启失败",
-            );
-            if (typeof finalState !== "boolean") {
-              setAutostart(!v);
-              return;
-            }
-            setAutostart(finalState);
-            await save({ autostartEnabled: finalState });
-          }}
-        />
-        <ToggleRow
-          label="关窗时释放界面内存"
-          sub="关闭窗口时销毁 WebView，省约 80MB 内存"
-          checked={releaseOnClose}
-          onChange={(v) => {
-            setReleaseOnClose(v);
-            void save({ releaseWebviewOnClose: v });
-          }}
-        />
-      </Card>
-
-      <Card className="flex flex-col gap-1 p-2">
-        <SettingsRow
-          label="关于"
-          sub={`${APP_INFO.name} · ${APP_INFO.license}`}
-          control={
-            <Button variant="ghost" size="sm" onClick={() => setHistoryOpen(true)}>
-              查看更新历史（{CHANGELOG.length} 版）
-            </Button>
-          }
-        />
-        <SettingsRow
-          label="版本"
-          sub={latestDate()}
-          control={<span className="text-sm tabular-nums text-muted-foreground">v{CHANGELOG[0]?.version ?? "0.0.0"}</span>}
-        />
-        <SettingsRow
-          label="仓库"
-          sub={APP_INFO.repoUrl}
-          control={
-            <Button
-              variant="ghost"
-              size="sm"
-              // open_external 有 scheme 白名单（Rust 侧 is_allowed_external_url），
-              // 非法 scheme 会 reject——用 invokeOrToast 让失败可见，而不是静默丢弃。
-              onClick={() =>
-                void invokeOrToast("open_external", { url: APP_INFO.repoUrl }, "打开仓库链接失败")
-              }
-            >
-              打开
-            </Button>
-          }
-        />
-      </Card>
-
-      <p className="px-1 text-xs text-muted-foreground">
-        分类图例：{Object.values(CATEGORY_LABELS).join(" / ")}
-      </p>
-
-      <Modal open={historyOpen} onClose={() => setHistoryOpen(false)} ariaLabel="更新历史" className="modal-surface">
+    <section className="shell-page">
+      <h1>设置</h1>
+      <nav className="shell-sections" aria-label="设置分类">
+        {[["general", "常规"], ["appearance", "外观"], ["about", "安装与关于"]].map(([id, label]) => (
+          <button key={id} aria-current={section === id ? "location" : undefined} onClick={() => go(id)}>{label}</button>
+        ))}
+      </nav>
+      <div id="general" data-group tabIndex={-1}>
+        <Card className="shell-group">
+          {failed && <Button variant="ghost" onClick={retry}>读取设置失败，点击重试</Button>}
+          <ToggleRow id="autostart" label="开机自启" sub="登录系统时自动启动" disabled={busy}
+            checked={config?.autostartEnabled ?? false} onChange={(value) => save({ autostartEnabled: value })} />
+          <ToggleRow id="release" label="关窗时释放界面内存" sub={releaseWebviewHint(platform)} disabled={busy}
+            checked={config?.releaseWebviewOnClose ?? false} onChange={(value) => save({ releaseWebviewOnClose: value })} />
+        </Card>
+      </div>
+      <div id="appearance" data-group tabIndex={-1}>
+        <Card className="shell-group">
+          <SettingsRow id="style" label="界面风格" control={<SettingsChoice label="界面风格" value={appearance}
+            options={[{ value: "classic", label: "经典" }, { value: "glass", label: "柔光玻璃" }]}
+            onChange={(value) => { if (!applyAppearance(value === "glass" ? "glass" : "classic")) toast("无法记住外观偏好", "warning"); }} />} />
+          <SettingsRow id="theme" label="明暗" control={<Button variant="outline" size="sm" onClick={() => toggleTheme()}>切换明暗</Button>} />
+        </Card>
+      </div>
+      <div id="about" data-group tabIndex={-1}>
+        <Card className="shell-group">
+          <InstallRow />
+          {isWindows(platform) && <SettingsRow id="shortcut" label="桌面快捷方式" control={
+            <Button variant="outline" size="sm" disabled={creating} onClick={async () => {
+              setCreating(true);
+              try { await invoke("create_desktop_shortcut"); toast("已创建桌面快捷方式", "success"); }
+              catch (e) { toast(String(e), "error"); }
+              finally { setCreating(false); }
+            }}>创建</Button>} />}
+          <SettingsRow label={"关于 " + APP_INFO.name} sub={APP_INFO.license} control={
+            <Button variant="outline" size="sm" onClick={() => setHistoryOpen(true)}>查看更新历史</Button>} />
+          <SettingsRow id="repo" label="仓库" sub={APP_INFO.repoUrl} control={<Button variant="outline" size="sm"
+            onClick={() => void invokeOrToast("open_external", { url: APP_INFO.repoUrl }, "打开仓库链接失败")}>打开</Button>} />
+        </Card>
+      </div>
+      <Modal open={historyOpen} onClose={() => setHistoryOpen(false)} ariaLabel="更新历史" className="modal-surface rounded-2xl">
         <div className="flex max-h-[60vh] w-[min(560px,90vw)] flex-col gap-3 overflow-y-auto p-5">
-          <h2 className="text-base font-medium">更新历史</h2>
+          <div className="flex items-center justify-between"><h2 className="text-base font-medium">更新历史</h2>
+            <Button size="sm" variant="ghost" onClick={() => setHistoryOpen(false)}>关闭</Button>
+          </div>
           {CHANGELOG.map((entry) => (
             <div key={entry.version} className="flex flex-col gap-1">
               <div className="flex items-baseline gap-2">
@@ -149,10 +100,6 @@ export function SettingsTab({ onChanged }: { onChanged?: () => void }) {
           {CHANGELOG.length === 0 && <p className="text-sm text-muted-foreground">暂无版本记录。</p>}
         </div>
       </Modal>
-    </div>
+    </section>
   );
-}
-
-function latestDate(): string {
-  return CHANGELOG[0] ? `最近更新：${CHANGELOG[0].date}` : "";
 }

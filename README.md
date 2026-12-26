@@ -34,14 +34,14 @@ CI 已配好 Windows + macOS 双平台构建与发版。
 
 大部分模板只给你一个窗口。Deskbase 给你的是生产环境里真正花时间踩坑的部分：
 
-- **🔐 能面对真实网络的签名自动更新。** 单飞闸（并发检查只放一个）、指数退避、多端点按序回退、
+- **🔐 能面对真实网络的签名自动更新。** 单飞闸（并发检查只放一个）、指数退避、多端点并行比对与同版本回退、
   错误分类码、可撤销的自动重启、一键发版链（`npm run release`：bump 版本 → tag → CI 双平台构建 →
   跨平台合并 `updater.json` → 附到 Release）。附带本地假更新服务器，不发版也能端到端联调整条链路。
 - **🎨 设计体系，而不是一个 CSS 文件。** 设计 token（浅/深双主题 × classic/glass 双材质）、
   30+ 可访问组件（按钮/卡片/开关/弹窗/菜单/toast/徽章…）、layout 壳（拖拽区/托盘感知顶栏）、
   动效体系（三档时长 + 统一 easing + `prefers-reduced-motion` 守卫）——由真实浏览器回归测试验证，
   不靠感觉。
-- **🧱 桌面端正确的应用骨架。** 系统托盘、单实例锁、关窗销毁 webview（隐藏时省约 80MB 内存）、
+- **🧱 桌面端正确的应用骨架。** 系统托盘、单实例锁、关窗默认隐藏（可选释放界面内存）、
   DWM 圆角、命令分层、路径白名单安全原语、JSON 配置持久化。
 - **🤖 由机器执行的工程纪律。** 每次 push 前本地 7 项门禁（组件体量/fmt/eslint/tsc/vitest/
   clippy/cargo test），CI 同标准把关。版本号单一真源。模板用它教的标准要求自己。
@@ -93,8 +93,7 @@ npm run tauri dev
 > 首次安装若报 `Cannot read properties of null (reading 'edgesOut')`，是 npm 10.9.x +
 > vitest 4 可选 peer 的已知 bug：加 `--legacy-peer-deps` 跑一次生成 lockfile 之后即恢复正常。
 
-`npm run tauri dev` 起来后能看到：左侧导航（首页/监控/设置）、顶栏（拖拽区/主题切换/更新状态）、
-首页示例、设置页（自动开机 + 更新历史弹框）、托盘菜单（打开面板/检查更新/退出）。
+`npm run tauri dev` 起来后能看到：首页和设置。用 Ctrl+K（macOS 上为 Cmd+K）按中文、拼音或首字母定位页面与设置。设置分为常规、外观、安装与关于，支持经典和柔光玻璃两种风格，每种都可切换明暗。托盘可打开面板、检查更新、重新加载界面或退出。
 
 ## 目录结构
 
@@ -129,7 +128,7 @@ deskbase/
 
 ```
 用户点「检查更新」
-  → Rust commands/update.rs：单飞闸（并发只放一个）+ endpoints 多源按序回退
+  → Rust commands/update.rs：单飞闸（并发只放一个）+ 并行检查各源，选择最高版本
       + 指数退避重试 + classify_update_error 错误分类码 + update:* 事件
   → 前端 UpdateContext：idle→checking→available→downloading→ready→error/uptodate
   → 用户点「重启安装」：8 秒可撤销倒计时 → tauri-plugin-process 重启
@@ -148,6 +147,16 @@ node desktop/scripts/fake-update-server.mjs --dir desktop/src-tauri/target/relea
 APP_UPDATE_ENDPOINT=http://127.0.0.1:8787/updater.json npm run tauri dev
 ```
 
+### 可选的最低版本策略
+
+默认只提示更新。确需停用旧版本时，在发版前添加 desktop/release-policy.json，并明确最低支持版本。例如以下内容适用于发布版本不低于 1.2.0 的应用。
+
+    { "enforced": true, "minSupportedVersion": "1.2.0" }
+
+生成 Windows 合并清单时，脚本用该应用的 Tauri 签名密钥单独签署策略。客户端用配置中的公钥验签，核对应用标识、目标版本和 90 天有效期。当前版本低于最低版本时要求更新。无策略、过期或验签失败时保留普通更新流程。此精简实现仅在取得有效清单后执行，不缓存离线限制。后续发布移除文件即可恢复普通更新。
+
+发版工作流在合并两个平台后统一上传。清单缺少平台、签名为空、版本不一致、下载地址非 HTTPS 或 NSIS 超过 15 MiB 都会终止发布。Gitee 镜像仍可选。
+
 ## 常用命令
 
 ```bash
@@ -155,6 +164,8 @@ cd desktop
 
 npm run tauri dev        # 开发（前端 HMR；改 Rust 需重启）
 npm run vite:build       # 只构建前端（tsc + vite）
+node scripts/check-shell.mjs    # 前端构建后跑浏览器交互测试，模拟桌面 IPC
+node --test scripts/check-updater.mjs  # 临时数据验证清单生成规则
 npm test                 # vitest 单测
 npm run lint             # eslint（react-hooks 规则是重点）
 npm run motion:check     # 真实浏览器动效回归（重型手动项：需 npx playwright install，
@@ -196,8 +207,8 @@ cd desktop && npm run release -- --patch    # 发版（tag，见 CLAUDE.md「发
 
 ## 沉淀在壳子里的生产经验
 
-- 关窗**销毁** webview 省约 80MB 内存（`release_webview_on_close`），靠托盘重生；退出用
-  `ExitRequested{code:None}` 拦截。
+- 关窗默认隐藏并保留页面。开启“关窗时释放界面内存”后，普通窗口关闭会销毁界面，打开时重建。旧配置继续生效。
+- WebView 故障在 10 分钟内最多自动恢复 3 次。可通过托盘重新加载界面。前端错误经限长、脱敏和去重后写入应用日志目录中的 ui-errors.log，上限 256 KiB。
 - 窗口不可见时**必须**停轮询：`useAppHidden` + `refetchInterval: false`。
 - `updater.json` **跨平台合并**（`UPDATER_MERGE_INTO`）：两个平台各产片段，Windows 侧统一合并——防互覆。
 - 镜像失败不能静默：push 后必须回头验证客户端实际读的 raw 地址且版本号匹配。

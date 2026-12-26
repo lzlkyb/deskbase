@@ -31,6 +31,7 @@ const h = vi.hoisted(() => {
   return {
     handlers,
     order,
+    failListen: false,
     invoke: vi.fn(async (cmd: string) => {
       order.push(`invoke:${cmd}`);
       return undefined;
@@ -43,6 +44,7 @@ vi.mock("../lib/tauri", () => ({ invoke: h.invoke }));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: h.relaunch }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (event: string, handler: (e: { payload: unknown }) => void) => {
+    if (h.failListen) throw new Error("listen failed");
     h.order.push(`listen:${event}`);
     const list = h.handlers.get(event) ?? [];
     list.push(handler);
@@ -148,6 +150,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   localStorage.clear();
   h.handlers.clear();
+  h.failListen = false;
   h.order.length = 0;
   h.invoke.mockClear();
   h.relaunch.mockClear();
@@ -261,7 +264,7 @@ describe("事件驱动的状态转移", () => {
     expect(state().update?.version).toBe("99.9.9");
   });
 
-  it("update:ready 置 100% 并清掉下载守卫（可以再发起下载）", async () => {
+  it("安装完成后保持 ready，禁止重复安装和定时覆盖", async () => {
     await mount();
     await emit("update:available", available());
     await act(async () => {
@@ -272,12 +275,14 @@ describe("事件驱动的状态转移", () => {
     expect(state().status).toBe("ready");
     expect(state().progress).toBe(100);
 
-    // 守卫若没复位，这次调用会被静默吞掉 —— 表现是「装完了点不动」。
+    // 安装成功后只能等待重启。
     h.invoke.mockClear();
     await act(async () => {
       void state().downloadAndInstall();
     });
-    expect(h.invoke).toHaveBeenCalledWith("start_update");
+    await emit("update:checking");
+    expect(state().status).toBe("ready");
+    expect(h.invoke).not.toHaveBeenCalled();
   });
 
   it("update:error 记录原始文案并复位下载守卫", async () => {
@@ -295,7 +300,7 @@ describe("事件驱动的状态转移", () => {
     await act(async () => {
       void state().downloadAndInstall();
     });
-    expect(h.invoke).toHaveBeenCalledWith("start_update");
+    expect(h.invoke).toHaveBeenCalledWith("start_update", { expectedVersion: "99.9.9" });
   });
 });
 
@@ -317,7 +322,7 @@ describe("下载重入防护", () => {
     await act(async () => {
       void state().downloadAndInstall();
     });
-    expect(h.invoke).not.toHaveBeenCalledWith("start_update");
+    expect(h.invoke.mock.calls.some(c => c[0] === "start_update")).toBe(false);
   });
 
   it("下载进行中不接受新检查（runCheck/silentCheck 的 downloadingRef 守卫）", async () => {
@@ -596,4 +601,22 @@ describe("失败提示的打扰程度", () => {
     expect(state().errorCode).toBe("signature");
     expect(state().errorToastAllowed).toBe(true);
   });
+});
+
+it("强制更新不接受稍后，失败后提供重新检查", async () => {
+  await mount();
+  await emit("update:available", { ...available(), required: true });
+  expect(document.querySelector('[aria-label="需要更新"]')).toBeTruthy();
+  await act(async () => state().dismissUpdate());
+  expect(state().isDismissed("99.9.9")).toBe(false);
+  await emit("update:error", { message: "offline", code: "network" });
+  expect(document.body.textContent).toContain("重新检查");
+});
+
+it("事件注册失败时不启动更新，也不滞留在检查中", async () => {
+  h.failListen = true;
+  await mount();
+  expect(h.invoke).not.toHaveBeenCalled();
+  expect(state().status).toBe("error");
+  expect(state().errorToastAllowed).toBe(false);
 });

@@ -1,3 +1,6 @@
+import { ToastProvider } from "./components/ui/toast";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { installGlobalErrorReporting } from "./lib/uiErrorReport";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -9,6 +12,10 @@ import "./index.css";
 // 独立模块导入保证 Vite 开发注入与生产构建都包含补充样式。
 import "./interaction-refinements.css";
 import "./appearance.css";
+import "./mac-window-chrome.css";
+import "./shell.css";
+
+installGlobalErrorReporting();
 
 // 启动即应用已保存的主题，避免首帧闪烁。
 document.documentElement.classList.toggle("dark", getStoredTheme() === "dark");
@@ -26,10 +33,12 @@ const queryClient = new QueryClient({
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <UpdateProvider>
-        <App />
-      </UpdateProvider>
-    </QueryClientProvider>
+    <ErrorBoundary>
+      <QueryClientProvider client={queryClient}>
+        <ToastProvider>
+          <UpdateProvider><App /></UpdateProvider>
+        </ToastProvider>
+      </QueryClientProvider>
+    </ErrorBoundary>
   </React.StrictMode>,
 );

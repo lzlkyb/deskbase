@@ -38,7 +38,7 @@ export function useFocusTrap(
     const prev = document.activeElement as HTMLElement | null;
     const focusables = () => Array.from(node.querySelectorAll<HTMLElement>(
       'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
-    )).filter(el => !el.matches(":disabled") && !el.closest("[inert]") && el.getClientRects().length > 0);
+    )).filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && !el.closest("[inert]") && el.getClientRects().length > 0);
     focusables()[0]?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
       // IME 组词中的 Esc 属于输入法（收候选窗），不触发关闭——
@@ -64,7 +64,10 @@ export function useFocusTrap(
     node.addEventListener("keydown", onKey);
     return () => {
       node.removeEventListener("keydown", onKey);
-      prev?.focus?.();
+      // 若页面导航已经把焦点交给目标设置，弹窗退场不能把它抢回顶栏。
+      if (document.activeElement === document.body || node.contains(document.activeElement)) {
+        prev?.focus?.();
+      }
     };
   }, [ref, enabled]);
 }

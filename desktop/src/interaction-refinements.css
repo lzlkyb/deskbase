@@ -1,5 +1,4 @@
 /* 操作界面的动效只表达状态，滚动和输入位置保持稳定。 */
-.animate-tab-in[data-page-motion="slide"] {animation-name:tab-fade-in;animation-duration:var(--dur-exit)}
 .ui-overlay, .ui-surface {
   opacity:1;
   transition:opacity var(--dur-enter) var(--ease),transform var(--dur-enter) var(--ease);

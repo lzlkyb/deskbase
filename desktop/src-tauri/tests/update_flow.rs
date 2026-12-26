@@ -25,9 +25,7 @@ use tauri::test::mock_builder;
 use tauri::Listener;
 
 /// 起一个一次性 HTTP 更新源，返回端口。`manifest_for_port` 延迟到端口分配后
-/// 再生成 manifest（URL 里要嵌端口）。最多服务 10 个连接：check 一次 manifest、
-/// start_update 内复查一次 manifest、验签失败最多重试 3 次安装包，之后监听
-/// 线程自行退出。
+/// 再生成 manifest。多个端点独立运行，避免并行请求在单线程假源上互相阻塞。
 fn spawn_local_update_source<F>(manifest_for_port: F, artifact: Vec<u8>, artifact_path: &str) -> u16
 where
     F: FnOnce(u16) -> String,
@@ -38,7 +36,7 @@ where
     let manifest = manifest_for_port(port);
     let artifact_path = artifact_path.to_string();
     std::thread::spawn(move || {
-        for stream in listener.incoming().take(10) {
+        for stream in listener.incoming().take(32) {
             let Ok(mut stream) = stream else { break };
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -138,11 +136,6 @@ fn local_http_source_drives_check_download_and_signature_failure() {
     );
 
     // 命令从进程环境读端点（resolve_update_endpoints），测完清掉避免影响其它测试。
-    std::env::set_var(
-        "APP_UPDATE_ENDPOINT",
-        format!("http://127.0.0.1:{port}/updater.json"),
-    );
-
     // 订阅全部更新事件，按 (事件名, payload) 收集。
     let (tx, rx) = channel::<(String, String)>();
     for name in [
@@ -160,6 +153,41 @@ fn local_http_source_drives_check_download_and_signature_failure() {
             let _ = tx.send((name.clone(), event.payload().to_string()));
         });
     }
+
+    let url = format!("http://127.0.0.1:{port}");
+    // 两个都能升级的镜像给出不同版本。较旧的候选排在前面，仍应选择新版。
+    let intermediate = format!("{next_version}-rc.1");
+    let lagging = spawn_local_update_source(
+        |_| format!(r#"{{"version":"{intermediate}","url":"{url}/lagging","signature":"old"}}"#),
+        vec![],
+        "/lagging",
+    );
+    let old = spawn_local_update_source(
+        |_| format!(r#"{{"version":"0.0.0","url":"{url}/old","signature":"old"}}"#),
+        vec![],
+        "/old",
+    );
+    let missing = spawn_local_update_source(|_| "{}".into(), vec![], "/missing");
+    let fallback =
+        format!("http://127.0.0.1:{missing}/updater.json,http://127.0.0.1:{old}/updater.json");
+    std::env::set_var("APP_UPDATE_ENDPOINT", &fallback);
+    check_update(app.handle().clone());
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(10)).unwrap().0,
+        "update:checking"
+    );
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(10)).unwrap().0,
+        "update:uptodate"
+    );
+    std::env::set_var(
+        "APP_UPDATE_ENDPOINT",
+        format!("{fallback},http://127.0.0.1:{lagging}/updater.json,{url}/updater.json"),
+    );
+    start_update(app.handle().clone(), intermediate).unwrap();
+    let (evt, data) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(evt, "update:error");
+    assert!(data.contains("stale"));
 
     // 第一跳：只检查 ⇒ 应收到 available 且版本为 next_version。
     check_update(app.handle().clone());
@@ -186,7 +214,7 @@ fn local_http_source_drives_check_download_and_signature_failure() {
 
     // 第二跳：下载 + 安装。假签名 ⇒ 重试 3 次后发 error{signature}。
     // ready 绝不该出现（2026-10-18 假签名实测抓到的回归点）。
-    start_update(app.handle().clone());
+    start_update(app.handle().clone(), next_version.clone()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut saw_downloading = false;
     let mut saw_progress = false;
@@ -194,8 +222,7 @@ fn local_http_source_drives_check_download_and_signature_failure() {
     while Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_secs(60)) {
             Ok((name, payload)) => match name.as_str() {
-                // start_update 内部会复查，重复发这两个属预期
-                "update:checking" | "update:available" => {}
+                "update:checking" | "update:available" => panic!("下载复查不应让界面退回检查状态"),
                 "update:downloading" => saw_downloading = true,
                 "update:progress" => saw_progress = true,
                 "update:ready" => panic!("假签名不应走到 ready: {payload}"),

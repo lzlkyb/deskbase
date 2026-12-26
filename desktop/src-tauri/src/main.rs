@@ -1,16 +1,16 @@
-//! 桌面壳入口：托盘 / 单实例 / 无边框窗口 / 关窗销毁重建 / 更新命令注册。
-//!
-//! 这是壳子的 Rust 侧全部家当。业务模块（HTTP 服务、数据库、各域命令）在
-//! `lib.rs` 里挂，本文件只管「一个常驻托盘的桌面应用」本身。
-//!
-//! 承自生产项目的三个关键设计，改动前先读注释：
-//! 1. 关窗**销毁**窗口而不是 hide：webview 进程组实测占约 80MB，hide 一个字节都不释放；
-//! 2. 拦 `ExitRequested{code:None}`：关窗销毁后「最后一个窗口关闭」不应退出应用；
-//! 3. `sync_window_visibility` 5s 状态复核：mac 最小化不发窗口事件，只靠事件会漏暂停。
+//! 桌面壳入口。默认关窗隐藏，用户可选择释放 WebView。
+//! 所有显隐路径共享一个状态，避免最小化、托盘与定期复核互相覆盖。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+#[cfg(any(test, target_os = "macos"))]
+mod mac_window;
+#[cfg(any(windows, target_os = "macos"))]
+mod webview_crash;
 
 use png::Decoder;
 use tauri::menu::{Menu, MenuItem};
@@ -44,19 +44,77 @@ fn notify_toast(handle: &tauri::AppHandle, body: &str) {
 #[allow(dead_code)] // 同上：无调用点的模板件，业务接入后删除
 fn notify_toast(_handle: &tauri::AppHandle, _body: &str) {}
 
-/// 显示主窗口；若它已被销毁（关窗时我们会真的销毁以释放 webview），
-/// 则按 `tauri.conf.json` 里的原配置重建。
-///
-/// **安全前提（已逐条核实，别担心销毁窗口会阻功能）**：
-/// - 托盘挂在 app 上（`TrayIconBuilder::build(app)`），不是窗口级；
-/// - 桌面通知全走 `handle.notification()`，均为 app 级；
-/// - 业务循环（服务、轮询）跑在 tokio runtime（setup 里 spawn），与窗口无关。
-fn show_or_create_main_window(app: &tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+static REBUILD: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+fn app_hidden() -> bool {
+    HIDDEN.load(Ordering::Relaxed)
+}
+
+fn set_main_window_hidden(app: &tauri::AppHandle, hidden: bool) {
+    if HIDDEN.swap(hidden, Ordering::Relaxed) != hidden {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.emit("app:visibility", !hidden);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clear_profile_override() -> bool {
+    // WebView2 优先读取进程环境。保留系统设置，只让本进程使用自己的应用目录。
+    const KEY: &str = "WEBVIEW2_USER_DATA_FOLDER";
+    if std::env::var_os(KEY).is_none() {
+        return false;
+    }
+    std::env::remove_var(KEY);
+    true
+}
+
+fn recover_crashed_main_window(app: &tauri::AppHandle) {
+    let Some(w) = app.get_webview_window("main") else {
+        show_or_create_main_window(app);
+        return;
+    };
+    // destroy 只投递请求。等 Destroyed 释放同名窗口，不能在主线程阻塞等待。
+    if !REBUILD.swap(true, Ordering::SeqCst) {
+        if let Err(e) = w.destroy() {
+            REBUILD.store(false, Ordering::SeqCst);
+            log::error!("窗口重建失败 {e}");
+        }
+    }
+}
+
+fn present(w: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    mac_window::show(w, set_main_window_hidden);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = w.unminimize();
+        if w.show().is_ok() {
+            set_main_window_hidden(w.app_handle(), false);
+        }
         let _ = w.set_focus();
-        // 窗口本来就存在 → 是从隐藏态恢复，要通知前端恢复动画与轮询。
-        let _ = w.emit("app:visibility", true);
+    }
+}
+
+fn initialize_window(w: &tauri::WebviewWindow) {
+    apply_window_decorations(w);
+    #[cfg(windows)]
+    webview_crash::watch(w);
+    present(w);
+}
+
+fn show_or_create_main_window(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    let overridden = clear_profile_override();
+    if let Some(w) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        if overridden {
+            recover_crashed_main_window(app);
+            return;
+        }
+        present(&w);
         return;
     }
     // 从配置重建，保证尺寸 / 装饰 / 居中等与首次启动完全一致（不手写一份参数，
@@ -74,15 +132,17 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
     };
     match tauri::WebviewWindowBuilder::from_config(app, &cfg) {
         // 配置里 visible=false（防启动闪烁），所以重建后需显式 show。
-        Ok(builder) => match builder.build() {
-            Ok(w) => {
-                // 圆角要在 show 前打上，否则能看到一帧直角
-                apply_window_decorations(&w);
-                let _ = w.show();
-                let _ = w.set_focus();
+        Ok(builder) => {
+            #[cfg(windows)]
+            let builder = match app.path().app_local_data_dir() {
+                Ok(dir) => builder.data_directory(dir),
+                Err(_) => builder,
+            };
+            match builder.build() {
+                Ok(w) => initialize_window(&w),
+                Err(e) => log::error!("重建主窗口失败 {e}"),
             }
-            Err(e) => log::error!("重建主窗口失败: {e}"),
-        },
+        }
         Err(e) => log::error!("从配置构造窗口 builder 失败: {e}"),
     }
 }
@@ -256,7 +316,6 @@ fn refresh_tray(
 /// **两项必须都查**：只查 `is_minimized()` 会**破坏托盘隐藏暂停**——收进托盘时窗口
 /// `is_minimized()` 是 false，会误发 `visibility = true`，把已经暂停的轮询重新打开。
 fn sync_window_visibility(handle: &tauri::AppHandle) {
-    // 窗口已销毁（「关窗时释放界面内存」打开时的正常路径）→ 没有前端可通知，跳过。
     let Some(w) = handle.get_webview_window("main") else {
         return;
     };
@@ -264,11 +323,7 @@ fn sync_window_visibility(handle: &tauri::AppHandle) {
     // 最小化到 Dock 或任务栏 → is_minimized 为 true。
     // 读失败一律按「可见」处理：宁可漏暂停，也不能误暂停，把用户正看着的界面冻住。
     let hidden = !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false);
-    // 边沿触发：不加这层，5s 一次的 tick 会稳定产生每分钟 12 次无谓 IPC。
-    static LAST_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if LAST_HIDDEN.swap(hidden, std::sync::atomic::Ordering::Relaxed) != hidden {
-        let _ = w.emit("app:visibility", !hidden);
-    }
+    set_main_window_hidden(handle, hidden);
 }
 
 /// 后台周期任务加 panic 恢复：任务 panic 后该循环会**永久静默停止**，用户和日志都无感知。
@@ -295,6 +350,15 @@ where
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
+    #[cfg(windows)]
+    clear_profile_override();
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    let context = {
+        let mut ctx = context;
+        mac_window::configure(&mut ctx);
+        ctx
+    };
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -311,6 +375,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "notifications")]
     let builder = builder.plugin(tauri_plugin_notification::init());
 
+    #[cfg(target_os = "macos")]
+    let builder =
+        builder.on_web_content_process_terminate(webview_crash::on_web_content_terminated);
     builder
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -354,18 +421,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Show main window (config: visible=false, decorations=false)
             if let Some(window) = app.get_webview_window("main") {
-                // 与重建路径共用同一份装饰逻辑（见 `apply_window_decorations`）
-                apply_window_decorations(&window);
-                let _ = window.show();
-                let _ = window.set_focus();
+                initialize_window(&window);
             }
 
             // System tray
             let show_item = MenuItem::with_id(app, "show", "打开面板", true, None::<&str>)?;
             let check_update_item =
                 MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
+            let reload = MenuItem::with_id(app, "reload", "重新加载界面", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &check_update_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&show_item, &check_update_item, &reload, &quit_item])?;
 
             TrayIconBuilder::with_id("main-tray")
                 .tooltip(branding::APP_DISPLAY_NAME)
@@ -400,7 +465,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } = event
                     {
                         match tray_app.app_handle().get_webview_window("main") {
-                            Some(w) if w.is_visible().unwrap_or(false) => {
+                            Some(w) if w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false) => {
                                 // 收起：走正常关闭流程，由 `CloseRequested` 根据
                                 // 「关窗时释放界面内存」开关决定销毁还是仅隐藏——
                                 // 判断只写在一处，这里不重复。
@@ -414,11 +479,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .on_menu_event(move |tray_app, event| match event.id.as_ref() {
                     "show" => show_or_create_main_window(tray_app.app_handle()),
+                    "reload" => recover_crashed_main_window(tray_app.app_handle()),
                     "check_update" => {
-                        // 托盘直接触发后端更新任务（不依赖前端 webview 是否活着）。
-                        // 状态由 update:* 事件推给前端；webview 不在时任务是孤儿但仍会
-                        // 下载安装（安装由插件在 Rust 侧完成，与前端无关）。
-                        commands::start_update(tray_app.app_handle().clone());
+                        show_or_create_main_window(tray_app.app_handle());
+                        commands::check_update(tray_app.app_handle().clone());
                     }
                     "quit" => {
                         tray_app.exit(0);
@@ -461,6 +525,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            mac_window::mac_center_traffic_lights,
+            #[cfg(target_os = "macos")]
+            mac_window::mac_titlebar_double_click,
+            #[cfg(target_os = "macos")]
+            mac_window::mac_main_window_mode,
+            app_hidden,
+            commands::report_ui_error,
+            commands::create_desktop_shortcut,
             commands::get_config,
             commands::save_config,
             commands::get_autostart,
@@ -473,80 +546,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::check_update,
         ])
         .on_window_event(|window, event| match event {
+            _ if window.label() != "main" => (),
+            #[cfg(target_os = "macos")]
+            tauri::WindowEvent::Destroyed => mac_window::detach(),
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                // 读「关窗时释放界面内存」开关。同步回调里不能 await，所以用 try_read；
-                // 拿不到锁（仅当恰有写者持锁，极罕见）时按配置默认值 true 处理。
-                // 为何不用 AtomicBool 镜像：配置写入点可能有多处，逐处同步镜像容易漏；
-                // 直接读配置才是单一事实源。
-                let release = window
-                    .app_handle()
-                    .state::<Arc<AppState>>()
-                    .config
-                    .try_read()
-                    .map(|c| c.release_webview_on_close)
-                    .unwrap_or(true);
-                if release {
-                    // 省内存模式：**不** prevent_close；让窗口连同 webview 一起销毁，
-                    // 释放约 80MB。应用不会退出——下面 `RunEvent::ExitRequested` 里拦住了
-                    // 「最后一个窗口关闭」引发的退出。需要界面时由托盘重建。
-                } else {
-                    // 秒开模式：仅隐藏，webview 保留，所以要通知前端暂停动画与轮询。
+                // 配置正在写入时优先保留页面，避免在 UI 线程等待异步写锁。
+                let release = window.state::<Arc<AppState>>().config.try_read()
+                    .is_ok_and(|c| c.release_webview_on_close);
+                #[cfg(target_os = "macos")]
+                let release = release && mac_window::is_windowed();
+                if !release {
                     api.prevent_close();
-                    let _ = window.hide();
-                    let _ = window.emit("app:visibility", false);
+                    #[cfg(target_os = "macos")]
+                    mac_window::hide();
+                    #[cfg(not(target_os = "macos"))]
+                    if window.hide().is_ok() {
+                        set_main_window_hidden(window.app_handle(), true);
+                    }
                 }
             }
-            // OS 级最小化 / 还原。**仅 Windows 有效**——mac 上最小化到 Dock 尺寸不变，
-            // tao 不会发 `Resized`，详见 `sync_window_visibility` 头注释。
-            // 1. Windows 上最小化只会触发 `Resized`，Tauri 没有独立的 Minimized 事件；
-            // 2. WebView2 在宿主窗口最小化时**不发** visibilitychange（实测最小化前后
-            //    webview CPU 几乎没降），所以前端的 `document.hidden` 兜底拿不到信号。
-            // 不处理的后果：暂停动画只在「收进托盘」路径生效，最小化照旧烧 CPU。
             tauri::WindowEvent::Resized(_) => {
-                // Resized 在拖动窗口边框时高频触发，只在最小化状态真正翻转时才发事件。
-                static LAST_MINIMIZED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                let minimized = window.is_minimized().unwrap_or(false);
-                if LAST_MINIMIZED.swap(minimized, std::sync::atomic::Ordering::Relaxed)
-                    != minimized
-                {
-                    let _ = window.emit("app:visibility", !minimized);
-                }
+                #[cfg(target_os = "macos")]
+                mac_window::recenter_traffic_lights();
+                sync_window_visibility(window.app_handle());
             }
             _ => {}
         })
-        .build(tauri::generate_context!())?
-        .run(|app_handle, event| {
-            // 只有 macOS 分支用得上 app_handle，其它平台不能让它变成未使用参数
-            // （clippy 带 -D warnings）。
-            #[cfg(not(target_os = "macos"))]
-            let _ = app_handle;
-            // macOS：点 Dock 图标。
-            //
-            // 不处理的后果：窗口是真被销毁的，Dock 上图标还在但点下去什么都不发生——
-            // 用户只能从菜单栏图标唤回，而他很可能以为应用已经死了。
-            //
-            // `has_visible_windows` 为 true 时不管：系统自己会把窗口提到前面。
+        .build(context)?
+        .run(|app, event| match event {
+            tauri::RunEvent::WindowEvent {
+                label, event: tauri::WindowEvent::Destroyed, ..
+            } if label == "main" && REBUILD.swap(false, Ordering::SeqCst) => {
+                show_or_create_main_window(app);
+            }
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen {
-                has_visible_windows: false,
-                ..
-            } = event
-            {
-                show_or_create_main_window(app_handle);
-                return;
+            tauri::RunEvent::Reopen { .. } => {
+                mac_window::cancel_pending();
+                show_or_create_main_window(app);
             }
-            // 关掉最后一个窗口**不应**退出应用。
-            //
-            // Tauri 默认行为是“所有窗口关闭 → 退出进程”，而本壳子是常驻托盘应用：
-            // 关窗会真的销毁窗口，若不拦住这里，应用会跟着退出。
-            //
-            // 只拦 `code: None`：那是“窗口全关”触发的退出。托盘菜单「退出」走的是
-            // `tray_app.exit(0)`，会带 `code: Some(0)`，不在此列，因此真退出仍然正常。
-            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
-                api.prevent_exit();
-            }
+            // Cmd+Q 在窗口仍存在时也会传 None，只有最后一个窗口销毁时才阻止退出。
+            tauri::RunEvent::ExitRequested { code: None, api, .. }
+                if app.get_webview_window("main").is_none() => api.prevent_exit(),
+            _ => {}
         });
-
     Ok(())
 }

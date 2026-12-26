@@ -1,3 +1,5 @@
+import { useTitlebarDrag } from "../../hooks/useTitlebarDrag";
+import { isMacRuntime } from "../../lib/platform";
 import { useState, useEffect, useMemo, memo } from "react";
 import { getStoredTheme, toggleTheme } from "../../lib/theme";
 import { headerSecurityBadges, type SecurityFlags } from "../../lib/headerSecurityBadges";
@@ -29,6 +31,8 @@ function HeaderImpl({
   collapsed?: boolean;
   onToggleCollapse?: () => void;
 }) {
+  const drag = useTitlebarDrag();
+  const mac = isMacRuntime(navigator.userAgent);
   const [dark, setDark] = useState(() => getStoredTheme() === "dark");
 
   // 主题由 lib/theme 统一管理，这里只同步图标状态
@@ -43,7 +47,7 @@ function HeaderImpl({
 
   return (
     <header
-      data-tauri-drag-region
+      data-tauri-drag-region="false" onMouseDown={drag}
       className="app-header app-topbar flex shrink-0 items-center gap-2 border-b px-3"
     >
       {/* 左侧：侧栏开关 + 安全徽章（徽章仅在异常态出现，正常时这一区很窄） */}
@@ -65,7 +69,7 @@ function HeaderImpl({
 
       {/* 中部：拖拽空白（无系统标题栏，需要留足可拖区域）+ 下载期读数。
           读数只在这块空白里铺开、且自带 pointer-events:none，拖拽不受影响。 */}
-      <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center self-stretch">
+      <div data-tauri-drag-region="false" className="flex min-w-0 flex-1 items-center self-stretch">
         <UpdateReadout />
       </div>
 
@@ -76,11 +80,12 @@ function HeaderImpl({
             variant="ghost"
             size="sm"
             onClick={onOpenSearch}
-            title="搜索页面与设置（Ctrl+K）"
-            aria-label="搜索（Ctrl+K）"
-            className="gap-1.5 text-muted-foreground"
+            title="搜索页面与设置"
+            aria-label="搜索页面与设置"
+            className="shell-search gap-1.5 text-muted-foreground"
           >
-            <Icon name="search" size={18} />
+            <Icon name="search" size={16} />
+            <span>搜索页面与设置</span><kbd>{mac ? "⌘" : "Ctrl"} K</kbd>
           </Button>
         )}
         <Button
@@ -92,7 +97,7 @@ function HeaderImpl({
           <Icon name={dark ? "sun" : "moon"} size={18} />
         </Button>
 
-        <TitleBarControls />
+        {!mac && <TitleBarControls />}
       </div>
     </header>
   );

@@ -1,3 +1,5 @@
+import { isAppHidden } from "../lib/appVisibility";
+import { RequiredUpdate } from "../components/update/RequiredUpdate";
 import { createContext, useContext, useState, useCallback, useEffect, useRef, type ReactNode } from "react";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { invoke } from "../lib/tauri";
@@ -12,6 +14,7 @@ export type UpdateStatus = "idle" | "checking" | "available" | "downloading" | "
 
 /** 更新信息（由后端 check_update / start_update 通过事件推送，仅含展示所需字段，不再依赖插件 Update 对象） */
 export interface UpdateInfo {
+  required?: boolean;
   version?: string;
   body?: string | null;
   /** 发布日期（ISO 8601 / RFC 3339），如 "2026-07-17T00:00:00Z" */
@@ -205,6 +208,8 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     }
   });
   const checkingRef = useRef(false);
+  const readyRef = useRef(false);
+  const listening = useRef(false);
   const downloadingRef = useRef(false);
   /** 重启重入防护（与 downloadingRef 同理：state 在同帧内是旧值，挡不住连点） */
   const restartingRef = useRef(false);
@@ -228,7 +233,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     // 与 runCheck 同样挡 downloading：下载进行中并发检查，后端的 update:checking /
     // update:available 复查事件会被监听器的 downloadingRef 守卫吃掉，没有任何事件
     // 能把状态救回来（runCheck 处的同款注释）。静默检查只是"顺手问问"，不值得冒险。
-    if (checkingRef.current || downloadingRef.current) return;
+    if (checkingRef.current || downloadingRef.current || readyRef.current) return;
     checkingRef.current = true;
     userInitiatedRef.current = false; // 这一轮失败不弹 toast
     try {
@@ -252,11 +257,15 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   // ─── 检查更新（manual=false 自动/启动/定时；manual=true 用户主动点击）──
   // 自动检查只更新版本号区域状态、不弹「已是最新」提示框；手动检查命中 uptodate 才弹框。
   const runCheck = useCallback(async (manual: boolean) => {
-    // 下载进行中不接受检查：状态会被打成 checking，而 start_update 内部复查发的
-    // checking/available 事件又被监听器的 downloadingRef 守卫吃掉，没有任何事件
-    // 能把状态救回来 → 徽章永远停在「检查中」。下载完成后可再查。
-    if (checkingRef.current || downloadingRef.current) return;
+    // 检查和安装共用后端锁，下载中或等待重启时保持现有界面。
+    if (checkingRef.current || downloadingRef.current || readyRef.current) return;
     checkingRef.current = true;
+    if (!listening.current) {
+      setError("更新监听尚未就绪，请重新加载界面");
+      setStatus("error");
+      checkingRef.current = false;
+      return;
+    }
     manualCheckRef.current = manual;
     userInitiatedRef.current = manual;
     setStatus("checking");
@@ -292,7 +301,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     // 启动自检已移到下方「监听后台更新事件」的 effect 里、await 完所有 listen 之后，
     // 原因见那里的注释。
     timerRef.current = setInterval(() => {
-      checkForUpdate();
+      if (!isAppHidden()) void checkForUpdate();
     }, CHECK_INTERVAL_MS);
 
     // cleanup 同时管两个定时器：24h 检查的 interval 在本 effect 里设，
@@ -308,20 +317,18 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // ─── 下载并安装（Rust 侧后台线程，不阻塞 UI）────
-
-  // ─── 下载并安装（Rust 侧后台线程，不阻塞 UI）────
   // 重入防护：连点不会触发 start_update 并发双下载；调用即乐观置 downloading，
   // 由 update:ready / update:error 复位守卫。
 
   const downloadAndInstall = useCallback(async () => {
-    if (!update || downloadingRef.current) return;
+    if (!update?.version || downloadingRef.current || readyRef.current || !listening.current) return;
     downloadingRef.current = true;
     userInitiatedRef.current = true; // 下载是明确的手动动作，失败必须告知
     setStatus("downloading");
     setError(null);
     setErrorCode(null);
     try {
-      await invoke("start_update");
+      await invoke("start_update", { expectedVersion: update.version });
     } catch (e) {
       console.error("[Update] start_update invoke 失败:", e);
       setError(String(e));
@@ -347,23 +354,24 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     const setupListeners = async () => {
       track(
         await listen("update:checking", () => {
-          // 下载进行中（start_update 内部复查也会发 checking），不回退状态
-          if (downloadingRef.current) return;
+          if (downloadingRef.current || readyRef.current) return;
           setStatus("checking");
           setError(null);
           setErrorCode(null);
         }),
       );
       track(
-        await listen<{ version: string; body: string | null; date?: string | null; currentVersion?: string }>("update:available", (e) => {
-          // 下载进行中（start_update 内部复查会再发 available），保持 downloading 不被回退
-          if (downloadingRef.current) return;
+        await listen<{ version: string; body: string | null; date?: string | null; currentVersion?: string; required?: boolean }>("update:available", (e) => {
+          if (downloadingRef.current || readyRef.current) return;
           setStatus("available");
-          setUpdate({ version: e.payload.version, body: e.payload.body, date: e.payload.date, currentVersion: e.payload.currentVersion });
+          setUpdate(e.payload);
+          manualCheckRef.current = false;
         }),
       );
       track(
         await listen("update:downloading", () => {
+          downloadingRef.current = true;
+          readyRef.current = false;
           setStatus("downloading");
           setProgress(0);
           setProgressIndeterminate(false);
@@ -391,6 +399,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       );
       track(
         await listen("update:ready", () => {
+          readyRef.current = true;
           setProgress(100);
           setStatus("ready");
           downloadingRef.current = false;
@@ -400,6 +409,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       );
       track(
         await listen<{ message: string; code?: string }>("update:error", (e) => {
+          if (readyRef.current) return;
           const { message, code } = e.payload;
           console.error("[Update] 更新失败:", code ?? "unknown", message);
           setError(message);
@@ -415,10 +425,8 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       );
       track(
         await listen("update:uptodate", () => {
-          // 与 checking / available 同款守卫：下载进行中不回退状态。后端 check_update
-          // 与 start_update 是两条独立命令（各自的单飞闸），前端调用侧虽已挡过一轮，
-          // 这里作为双保险——状态被打回 uptodate 会让进度读数与徽章全部错乱。
-          if (downloadingRef.current) return;
+          // 避免迟到的检查结果覆盖下载进度或等待重启状态。
+          if (downloadingRef.current || readyRef.current) return;
           // 进入「已是最新」可见状态（版本号 pill 显示）；4 秒后自动回到 idle。
           // 仅手动检查才弹「已是最新」提示框（manualCheck），自动检查（启动/定时）不弹框。
           setStatus("uptodate");
@@ -468,10 +476,19 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
 
     setupListeners().then(() => {
       // cancelled 时不再发起检查（组件已卸载，监听器也已注销）
-      if (!cancelled) doStartupCheck();
+      if (cancelled) return;
+      listening.current = true;
+      return doStartupCheck();
+    }).catch((e) => {
+      if (cancelled) return;
+      unlisteners.splice(0).forEach((stop) => stop());
+      setError(String(e));
+      setErrorToastAllowed(false);
+      setStatus("error");
     });
     return () => {
       cancelled = true;
+      listening.current = false;
       unlisteners.forEach((fn) => fn());
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -541,14 +558,14 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   // ─── 「稍后」抑制（按版本号记忆，换版本自动解除）────
   const dismissUpdate = useCallback(() => {
     const v = update?.version;
-    if (!v) return;
+    if (!v || update?.required) return;
     try {
       localStorage.setItem(DISMISSED_KEY, v);
     } catch {
       // 存储失败忽略
     }
     setDismissedVersion(v);
-  }, [update?.version]);
+  }, [update?.version, update?.required]);
 
   const isDismissed = useCallback(
     (version?: string) => {
@@ -561,8 +578,9 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   return (
     <UpdateContext.Provider value={{ status, update, progress, progressIndeterminate, bytesPerSec, downloadedBytes, totalBytes, restarting, autoRestartIn, cancelAutoRestart, error, errorCode, errorToastAllowed, checkForUpdate, manualCheckForUpdate, downloadAndInstall, restart, openUpdateNotes, dismissUpdate, isDismissed, manualCheck, acknowledgeUptodate: () => setManualCheck(false) }}>
       {children}
+      {update?.required && <RequiredUpdate />}
       {restarting && <RestartOverlay current={update?.currentVersion} next={update?.version} />}
-      <UpdateNotesDialog open={showNotes} update={update} onClose={closeUpdateNotes} onDownload={downloadAndInstall} onDismiss={dismissUpdate} />
+      <UpdateNotesDialog open={showNotes && !update?.required} update={update} onClose={closeUpdateNotes} onDownload={downloadAndInstall} onDismiss={dismissUpdate} />
     </UpdateContext.Provider>
   );
 }

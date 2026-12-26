@@ -1,84 +1,72 @@
 import { useEffect } from "react";
-import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
-import { LogicalSize } from "@tauri-apps/api/dpi";
-import { clampToWorkArea, parseSavedSize, saveSize, WINDOW_SIZE_KEY } from "../lib/windowState";
+import { getCurrentWindow, type Window } from "@tauri-apps/api/window";
+import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
+import { WINDOW_SIZE_KEY, parseSavedSize, saveSize, fitToWorkArea, fitMarginFor,
+  overflowsWorkArea, isWorkAreaSize } from "../lib/windowState";
+import { readCurrentMonitorArea } from "../lib/windowArea";
+import { isMacRuntime } from "../lib/platform";
+import { readMacWindowMode, setMacTitlebarHeight } from "../lib/macWindow";
+import { watchMacWindowChrome } from "../lib/macWindowChrome";
 
-/** 拖拽缩放时 onResized 每像素都触发，防抖后再写 localStorage */
-const SAVE_DEBOUNCE_MS = 400;
+async function normal(win: Window) {
+  if (isMacRuntime(navigator.userAgent) && await readMacWindowMode() !== "windowed") return false;
+  return !(await win.isMaximized() || await win.isMinimized() || await win.isFullscreen());
+}
 
-/**
- * 窗口尺寸持久化：启动恢复上次尺寸 + resize 防抖落盘（纯前端，零 Rust 改动）。
- * 设计边界见 lib/windowState.ts 顶部注释。
- */
-export function useWindowSizePersistence(): void {
+async function restore(win: Window, active: () => boolean) {
+  const saved = parseSavedSize(localStorage.getItem(WINDOW_SIZE_KEY));
+  const monitor = await readCurrentMonitorArea(saved?.position);
+  if (!monitor || !active() || !await normal(win)) return;
+  const { area, scale } = monitor;
+  const [inner, pos, currentScale] = await Promise.all([win.innerSize(), win.outerPosition(), win.scaleFactor()]);
+  const current = inner.toLogical(currentScale);
+  const fit = fitToWorkArea(saved ?? current, area, fitMarginFor(saved));
+  const { width, height } = fit.size;
+  const { x, y } = saved?.position ?? pos;
+  // 先移动到目标屏幕，再按目标屏幕的缩放比例设置内容尺寸。
+  const target = overflowsWorkArea({ x: x / scale, y: y / scale, width, height }, area)
+    ? new PhysicalPosition(Math.round(fit.position.x * scale), Math.round(fit.position.y * scale))
+    : new PhysicalPosition(x, y);
+  if (active() && (pos.x !== target.x || pos.y !== target.y)) await win.setPosition(target);
+  if (active() && (width !== current.width || height !== current.height || currentScale !== scale)) {
+    await win.setSize(new LogicalSize(width, height));
+  }
+}
+
+export function useWindowSizePersistence() {
   useEffect(() => {
-    // 纯浏览器 dev（非 Tauri WebView）里 getCurrentWindow 会直接抛错，静默跳过
-    let win: ReturnType<typeof getCurrentWindow>;
-    try {
-      win = getCurrentWindow();
-    } catch {
-      return;
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    const win = getCurrentWindow();
+    const stops: (() => void)[] = [];
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    if (isMacRuntime(navigator.userAgent)) {
+      stops.push(watchMacWindowChrome(win));
+      void setMacTitlebarHeight(52).catch(() => {});
     }
-
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    // 1) 启动恢复。上次关闭时若是最大化则跳过——恢复出来的也是最后一次的正常尺寸。
-    void (async () => {
-      try {
-        const saved = parseSavedSize(localStorage.getItem(WINDOW_SIZE_KEY));
-        if (!saved || (await win.isMaximized())) return;
-        // 🔴 按当前显示器尺寸夹取（审查 P2）：换到更小的屏幕后，上次的 2400×1400
-        // 会让窗口比屏幕还大，标题栏跑到屏幕外、右下角永远拖不到。
-        // 拿不到显示器信息时传 Infinity，clampToWorkArea 只做最小尺寸兜底。
-        let availW = Number.POSITIVE_INFINITY;
-        let availH = Number.POSITIVE_INFINITY;
-        try {
-          // `currentMonitor` 是模块级函数（`Window` 实例上没有这个方法，只有
-          // `availableMonitors()` 这类静态导出）。
-          const monitor = await currentMonitor();
-          const scale = monitor?.scaleFactor && monitor.scaleFactor > 0 ? monitor.scaleFactor : 1;
-          if (monitor) {
-            availW = monitor.size.width / scale;
-            availH = monitor.size.height / scale;
-          }
-        } catch {
-          // 权限缺失/纯浏览器：不夹取，保持原尺寸
-        }
-        const size = clampToWorkArea(saved, availW, availH);
-        await win.setSize(new LogicalSize(size.width, size.height));
-      } catch {
-        // Tauri API 不可用时静默跳过
-      }
-    })();
-
-    // 2) resize 落盘。最大化期间不写（临时尺寸不覆盖用户偏好）；
-    //    onResized 载荷在 Windows 下是物理像素，按 devicePixelRatio 折算成
-    //    逻辑像素再存（用 devicePixelRatio 而非 win.scaleFactor()，省一个
-    //    core:window:allow-scale-factor 权限；两者语义等价）。
-    //    最小化不再单独判：最小化尺寸 160x27 低于最小值，saveSize 钳制天然拒收。
-    void win
-      .onResized(async ({ payload }) => {
-        try {
-          if (await win.isMaximized()) return;
-          const logical = payload.toLogical(window.devicePixelRatio || 1);
-          clearTimeout(timer);
-          timer = setTimeout(() => saveSize(logical.width, logical.height), SAVE_DEBOUNCE_MS);
-        } catch {
-          // 同上：API 不可用时静默
-        }
-      })
-      .then((fn) => {
-        // 竞态防护：监听建立前组件已卸载，则立即解绑
-        if (cancelled) fn();
-        else unlisten = fn;
-      });
-
-    return () => {
-      cancelled = true;
+    const save = async () => {
+      const [monitor, inner, outer, pos] = await Promise.all([
+        readCurrentMonitorArea(), win.innerSize(), win.outerSize(), win.outerPosition(),
+      ]);
+      if (!monitor || isWorkAreaSize(outer.toLogical(monitor.scale), monitor.area)) return;
+      if (!await normal(win) || disposed) return;
+      const size = inner.toLogical(monitor.scale);
+      saveSize(size.width, size.height, { x: pos.x, y: pos.y });
+    };
+    const schedule = () => {
       clearTimeout(timer);
-      unlisten?.();
+      if (!disposed) timer = setTimeout(() => void save().catch(() => {}), 300);
+    };
+    void restore(win, () => !disposed).catch(() => {}).then(() => {
+      if (disposed) return;
+      for (const registration of [win.onMoved(schedule), win.onResized(schedule)]) {
+        void registration.then((stop) => disposed ? stop() : stops.push(stop)).catch(() => {});
+      }
+    });
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      stops.forEach((stop) => stop());
     };
   }, []);
 }

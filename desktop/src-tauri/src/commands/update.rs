@@ -1,14 +1,4 @@
-//! 自动更新相关的 IPC 命令（`start_update` / `check_update`）与其私有辅助。
-//!
-//! 从 `commands.rs` 拆出来的第一块（D19 方案 C 第 1 批）。选它打头阵的理由：
-//! 4 个私有辅助（`retry_with_backoff` / `resolve_update_endpoints` /
-//! `candidate_endpoint_groups` / `build_updater`）**全部只被本模块调用**，与其它域零耦合，
-//! 因此这一批能干净地验证「`pub use` 重导出 + `main.rs` 的 `invoke_handler!` 零改动」
-//! 这套机制到底成不成立——机制若不成立，在这里暴露远比在大搬动里暴露好查。
-//!
-//! 本文件是**纯搬动**：函数体逐字节未改，可用 `tools/fingerprint.py` 比对哈希验证。
-//! 唯一新增的是下面这行 import —— 区块内 13 处 `.emit()` 需要 `Emitter` trait 在作用域，
-//! 其余外部符号（`url::Url` / `tauri_plugin_updater::` / `serde_json::` 等）原本就是全限定路径。
+//! 检查和安装共享单飞锁，检查所有源后仅允许安装用户确认的版本。
 
 use tauri::Emitter;
 
@@ -230,7 +220,7 @@ fn resolve_update_endpoints() -> Result<Option<Vec<url::Url>>, String> {
 /// 启用后：CI 需要把每次发版的产物 + manifest 同步到该仓库的 `releases` 分支
 /// `latest/` 目录（见 .github/workflows/build.yml 的可选镜像步骤）。国内访问远比
 /// 任何公共 GitHub 代理稳定；失败时自动回退到 tauri.conf.json 配置的端点
-/// （见 candidate_endpoint_groups）。
+/// （见 candidate_endpoints）。
 ///
 /// 为何默认关：没配镜像时第一候选必然 404，每次检查更新白等一轮退避重试
 /// （2026-10-22 实测：旧逻辑每次检查多花 3.5 秒）。
@@ -241,307 +231,234 @@ fn gitee_repository() -> Option<String> {
     }
 }
 
-/// 候选更新源分组，按顺序尝试：前一组检查或下载任一步失败，才换下一组。
-/// 手动 env 覆盖（APP_UPDATE_ENDPOINT）存在时只用这一组、不做自动换源，保持覆盖语义单一可预期。
-fn candidate_endpoint_groups() -> Result<Vec<Option<Vec<url::Url>>>, String> {
-    if let Some(eps) = resolve_update_endpoints()? {
-        return Ok(vec![Some(eps)]);
-    }
-    let mut groups = Vec::new();
-    if let Some(repo) = gitee_repository() {
-        let gitee_url = format!("https://gitee.com/{repo}/raw/releases/latest/updater-gitee.json");
-        let gitee =
-            url::Url::parse(&gitee_url).map_err(|e| format!("Gitee 更新源 URL 无效: {e}"))?;
-        groups.push(Some(vec![gitee]));
-    }
-    groups.push(None); // 退回 tauri.conf.json 配置的端点
-    Ok(groups)
-}
-
-/// 构造 `Updater`：注入指定的端点（若有），否则用配置端点。
-/// 供 `check_update` / `start_update` 共用，确保更新源解析只有这一处实现（单一真相源）。
-/// 泛型 `R: Runtime`：让 mock 运行时的集成测试也能驱动作命令（见文件末尾测试）。
-///
-/// 超时设 180s：插件的 `timeout` 同时作用于 manifest 检查与安装包下载（`Update`
-/// 的 timeout 从 `Updater` 直传，无法只给一头设）。manifest 是几 KB 的小文件，
-/// 180 秒只为防"服务器收下连接再不响应"的永久挂死（reqwest 默认无总超时，
-/// 挂死时徽章会转到天荒地老）；安装包实测 ≤15MB，180s ≈ 83KB/s 的兜底网速，
-/// 更慢还有重试 2 次 + 换源兜底。常见场景不受影响：端点 404 走 ReleaseNotFound
-/// 秒回（不可重试），端点通畅也是秒回——只有"端点活着但不响应"的罕见死链
-/// 才会真的吃满 180s。
-fn build_updater<R: tauri::Runtime>(
+fn candidate_endpoints<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    endpoints: Option<Vec<url::Url>>,
-) -> Result<tauri_plugin_updater::Updater, String> {
-    use std::time::Duration;
-    use tauri_plugin_updater::UpdaterExt;
-    let app_handle = app.clone();
-    let mut builder = app_handle.updater_builder();
-    if let Some(eps) = endpoints {
-        builder = builder
-            .endpoints(eps)
-            .map_err(|e| format!("更新源配置无效（需 https）: {e}"))?;
+) -> Result<Vec<url::Url>, String> {
+    if let Some(eps) = resolve_update_endpoints()? {
+        return Ok(eps);
     }
-    builder
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("更新插件初始化失败: {e}"))
+    let mut sources = Vec::new();
+    if let Some(repo) = gitee_repository() {
+        sources.push(
+            url::Url::parse(&format!(
+                "https://gitee.com/{repo}/raw/releases/latest/updater-gitee.json"
+            ))
+            .map_err(|e| e.to_string())?,
+        );
+    }
+    if let Some(endpoints) = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|cfg| cfg["endpoints"].as_array())
+    {
+        for value in endpoints {
+            sources.push(serde_json::from_value(value.clone()).map_err(|e| e.to_string())?);
+        }
+    }
+    if sources.is_empty() {
+        return Err("未配置更新源".into());
+    }
+    Ok(sources)
 }
 
-/// 后台执行更新检查+下载安装，通过 Tauri event 推送状态到前端。
-/// 按 `candidate_endpoint_groups` 的顺序依次尝试候选源（默认 Gitee 优先、ghproxy/GitHub
-/// 回退），前一个候选检查或下载任一步失败就换下一个，全部失败才报错。内置指数退避重试：
-/// 每个候选内检查最多重试 2 次、下载安装最多重试 2 次。
-#[tauri::command]
-pub fn start_update<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
-    // 已有任务在跑就直接忽略本次触发（事件由在跑的那个推送，不重复发状态）。
-    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some(guard) = SingleFlight::acquire(&RUNNING) else {
-        log::info!("更新任务已在进行，忽略重复触发");
-        return;
-    };
-    tauri::async_runtime::spawn(async move {
-        let _guard = guard; // 持有到任务结束（含所有 early return）
-        let _ = app.emit("update:checking", ());
+use serde_json::{json, Value};
+use std::time::Duration;
+use tauri_plugin_updater::{Update, UpdaterExt};
 
-        let groups = match candidate_endpoint_groups() {
-            Ok(g) => g,
-            Err(e) => {
-                let _ = app.emit("update:error", serde_json::json!({ "message": e }));
-                return;
-            }
-        };
+type Failure = (&'static str, String);
+async fn probe<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    endpoint: url::Url,
+) -> Result<Option<Update>, Failure> {
+    // 插件默认在第一个合法清单停止。分开探测才能识别仍返回旧版本的镜像。
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![endpoint])
+        .and_then(|b| b.timeout(Duration::from_secs(180)).build())
+        .map_err(|e| ("config", e.to_string()))?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        retry_with_backoff(2, "检查更新", is_retryable_check_error, || {
+            updater.check()
+        }),
+    )
+    .await
+    .map_err(|_| ("timeout", "检查更新超时".into()))?
+    .map_err(|e| (classify_update_error(&e), e.to_string()))
+}
 
-        let mut last_message: Option<String> = None;
-        // 最近一次失败的机器可读原因，随 update:error 一起发（见 classify_update_error）。
-        let mut last_code: &'static str = "unknown";
-        for endpoints in groups {
-            let updater = match build_updater(&app, endpoints) {
-                Ok(u) => u,
-                Err(e) => {
-                    last_message = Some(e);
-                    last_code = "config";
-                    continue;
-                }
-            };
-
-            let check_result =
-                match retry_with_backoff(2, "检查更新", is_retryable_check_error, || {
-                    updater.check()
-                })
+async fn download<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    update: &Update,
+) -> Result<(), tauri_plugin_updater::Error> {
+    retry_with_backoff(
+        2,
+        "下载安装",
+        |e| matches!(error_class(e), ErrorClass::Network | ErrorClass::Timeout),
+        || {
+            let u = update.clone();
+            let ap = app.clone();
+            async move {
+                let mut downloaded_total: u64 = 0;
+                // 下载速度：窗口限流计算（~250ms 重算一次），不是每个 chunk 都重算——
+                // 快网速下 chunk 回调可能每秒触发好几十次，逐次算瞬时速率会跳得难看。
+                // downloaded/total 仍每 chunk 都发（百分比保持平滑），只有 bytesPerSec 在窗口
+                // 间隔内复用上一次算出的值。
+                let mut window_start = std::time::Instant::now();
+                let mut window_bytes: u64 = 0;
+                let mut last_bytes_per_sec: f64 = 0.0;
+                u.download_and_install(
+                    move |chunk_len, total| {
+                        downloaded_total += chunk_len as u64;
+                        window_bytes += chunk_len as u64;
+                        let elapsed = window_start.elapsed();
+                        if elapsed.as_millis() >= 250 {
+                            last_bytes_per_sec = window_bytes as f64 / elapsed.as_secs_f64();
+                            window_start = std::time::Instant::now();
+                            window_bytes = 0;
+                        }
+                        let _ = ap.emit(
+                            "update:progress",
+                            serde_json::json!({
+                                "downloaded": downloaded_total,
+                                "total": total,
+                                "bytesPerSec": last_bytes_per_sec,
+                            }),
+                        );
+                    },
+                    || {
+                        // 🔴 插件这个回调是 on_download_finish（updater.rs:712），触发点在
+                        // verify_signature **之前**。绝不能在这里发 update:ready——验签失败
+                        // 时前端会误进自动重启倒计时并 relaunch，而更新根本没装上
+                        // （2026-10-18 假签名实测：失败后 +9.2s app 被自行重启）。
+                        // update:ready 改到 download_and_install 成功返回之后发（见 match）。
+                    },
+                )
                 .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_code = classify_update_error(&e);
-                        last_message = Some(format!("检查更新失败: {e}"));
-                        continue;
-                    }
-                };
+            }
+        },
+    )
+    .await
+}
 
-            let update = match check_result {
-                Some(u) => u,
-                None => {
-                    // 下载链路不负责"已是最新"判定（那是 check_update 的事）。
-                    // 这里返回 None 说明下载前复查没拿到可用更新，发 error 而非 uptodate，
-                    // 避免把用户手上已有的可用更新静默清空；不再尝试下一个候选（各源应给出一致结论，
-                    // 换源重试只会徒增耗时）。
-                    let _ = app.emit(
-                        "update:error",
-                        serde_json::json!({
-                            "message": "下载前复查未找到可用更新，可能已发布新版本，请重新检查",
-                            "code": "stale"
-                        }),
-                    );
-                    return;
+async fn run_update<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    expected: Option<String>,
+) -> Result<(&'static str, Value), Failure> {
+    let endpoints = candidate_endpoints(app).map_err(|e| ("config", e))?;
+    let results =
+        futures_util::future::join_all(endpoints.into_iter().map(|url| probe(app, url))).await;
+    let mut candidates = Vec::new();
+    let mut current = false;
+    let mut last = ("manifest", "没有可用清单".to_string());
+    for result in results {
+        match result {
+            Ok(Some(update)) => {
+                if let Ok(version) = semver::Version::parse(&update.version) {
+                    candidates.push((version, update));
                 }
-            };
-
-            let date_str = update.date.map(|d| d.to_string());
-            let current_ver = update.current_version.clone();
-            let _ = app.emit(
-                "update:available",
-                serde_json::json!({
-                    "version": update.version,
-                    "body": update.body,
-                    "date": date_str,
-                    "currentVersion": current_ver,
-                }),
-            );
-
-            let _ = app.emit("update:downloading", ());
-
-            let app_progress = app.clone();
-            // 下载阶段保持「任何错误都重试」的原有语义：这里失败多半是链路抖动，
-            // 且重试会从头下载，代价可控；换源由外层 `continue` 负责。
-            let result = retry_with_backoff(
-                2,
-                "下载安装",
-                |_: &tauri_plugin_updater::Error| true,
-                || {
-                    let u = update.clone();
-                    let ap = app_progress.clone();
-                    async move {
-                        let mut downloaded_total: u64 = 0;
-                        // 下载速度：窗口限流计算（~250ms 重算一次），不是每个 chunk 都重算——
-                        // 快网速下 chunk 回调可能每秒触发好几十次，逐次算瞬时速率会跳得难看。
-                        // downloaded/total 仍每 chunk 都发（百分比保持平滑），只有 bytesPerSec 在窗口
-                        // 间隔内复用上一次算出的值。
-                        let mut window_start = std::time::Instant::now();
-                        let mut window_bytes: u64 = 0;
-                        let mut last_bytes_per_sec: f64 = 0.0;
-                        u.download_and_install(
-                            move |chunk_len, total| {
-                                downloaded_total += chunk_len as u64;
-                                window_bytes += chunk_len as u64;
-                                let elapsed = window_start.elapsed();
-                                if elapsed.as_millis() >= 250 {
-                                    last_bytes_per_sec =
-                                        window_bytes as f64 / elapsed.as_secs_f64();
-                                    window_start = std::time::Instant::now();
-                                    window_bytes = 0;
-                                }
-                                let _ = ap.emit(
-                                    "update:progress",
-                                    serde_json::json!({
-                                        "downloaded": downloaded_total,
-                                        "total": total,
-                                        "bytesPerSec": last_bytes_per_sec,
-                                    }),
-                                );
-                            },
-                            || {
-                                // 🔴 插件这个回调是 on_download_finish（updater.rs:712），触发点在
-                                // verify_signature **之前**。绝不能在这里发 update:ready——验签失败
-                                // 时前端会误进自动重启倒计时并 relaunch，而更新根本没装上
-                                // （2026-10-18 假签名实测：失败后 +9.2s app 被自行重启）。
-                                // update:ready 改到 download_and_install 成功返回之后发（见 match）。
-                            },
-                        )
-                        .await
-                    }
-                },
-            )
-            .await;
-
-            match result {
-                Ok(()) => {
-                    // 下载 + 验签 + 安装全部成功才宣告 ready，前端据此起自动重启倒计时。
-                    // Windows NSIS 路径走不到这里：install_inner 以 process::exit(0) 收尾，
-                    // 重启由安装器负责；macOS/Linux 走到这里，事件才有意义。
-                    let _ = app.emit("update:ready", ());
-                    return; // 这个源成功，结束
-                }
+            }
+            Ok(None) => current = true,
+            Err(e) => {
+                log::warn!("更新源不可用: {}", e.1);
+                last = e;
+            }
+        }
+    }
+    if candidates.is_empty() && !current {
+        return Err(last);
+    }
+    // 同版保留配置优先顺序，异版选最高版本；下载前若版本已变化必须重新确认。
+    candidates.sort_by(|a, b| b.0.cmp_precedence(&a.0));
+    let Some((_, best)) = candidates.first() else {
+        if expected.is_some() {
+            return Err(("stale", "更新已撤回，请重新检查".into()));
+        }
+        return Ok(("update:uptodate", Value::Null));
+    };
+    if let Some(version) = expected {
+        if version != best.version {
+            return Err(("stale", "可用版本已变化，请重新检查".into()));
+        }
+        let _ = app.emit("update:downloading", ());
+        let mut attempted = std::collections::HashSet::new();
+        for (_, update) in &candidates {
+            if update.version != version || !attempted.insert(update.download_url.as_str()) {
+                continue;
+            }
+            match download(app, update).await {
+                Ok(()) => return Ok(("update:ready", Value::Null)),
                 Err(e) => {
-                    last_code = classify_update_error(&e);
-                    last_message = Some(format!("下载安装失败: {e}"));
-                    continue; // 换下一个候选源重试
+                    last = (classify_update_error(&e), e.to_string());
+                    if !matches!(error_class(&e), ErrorClass::Timeout | ErrorClass::Network) {
+                        break;
+                    }
                 }
             }
         }
-
-        let _ = app.emit(
-            "update:error",
-            serde_json::json!({
-                "message": format!(
-                    "全部更新源均失败（已依次尝试）: {}",
-                    last_message.unwrap_or_else(|| "未知错误".into())
-                ),
-                "code": last_code
-            }),
-        );
+        return Err(last);
+    }
+    let key = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|c| c["pubkey"].as_str())
+        .unwrap_or_default();
+    let required = candidates.iter().any(|(_, u)| {
+        u.version == best.version
+            && super::update_policy::required(
+                &u.raw_json["policy"],
+                key,
+                &app.config().identifier,
+                &u.current_version,
+                &u.version,
+            )
     });
+    Ok((
+        "update:available",
+        json!({"version":best.version,"body":best.body,"date":best.date.map(|d|d.to_string()),
+        "currentVersion":best.current_version,"required":required}),
+    ))
 }
 
-/// 只检查更新、不下载，通过 Tauri event 把结果推给前端用于展示徽章。
-/// 与 `start_update` 共用 `updater.check()`、指数退避重试与候选源回退顺序，确保检查逻辑
-/// 只有这一处实现（单一真相源）。
+static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn launch<R: tauri::Runtime>(app: tauri::AppHandle<R>, expected: Option<String>) -> bool {
+    let Some(guard) = SingleFlight::acquire(&RUNNING) else {
+        return false;
+    };
+    tauri::async_runtime::spawn(async move {
+        if expected.is_none() {
+            let _ = app.emit("update:checking", ());
+        }
+        let (event, payload) =
+            run_update(&app, expected)
+                .await
+                .unwrap_or_else(|(code, message)| {
+                    ("update:error", json!({"code":code,"message":message}))
+                });
+        // 事件处理器可能立即发起下一步，先释放锁再投递终态。
+        drop(guard);
+        let _ = app.emit(event, payload);
+    });
+    true
+}
+
+#[tauri::command]
+pub fn start_update<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    expected_version: String,
+) -> Result<(), String> {
+    launch(app, Some(expected_version))
+        .then_some(())
+        .ok_or_else(|| "已有更新任务，请稍后重试".into())
+}
+
 #[tauri::command]
 pub fn check_update<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
-    // 与下载任务**分开**的闸：检查和下载可以并存，但各自不能重入。
-    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some(guard) = SingleFlight::acquire(&RUNNING) else {
-        log::info!("更新检查已在进行，忽略重复触发");
-        return;
-    };
-    tauri::async_runtime::spawn(async move {
-        let _guard = guard;
-        let _ = app.emit("update:checking", ());
-
-        let groups = match candidate_endpoint_groups() {
-            Ok(g) => g,
-            Err(e) => {
-                let _ = app.emit("update:error", serde_json::json!({ "message": e }));
-                return;
-            }
-        };
-
-        let mut last_message: Option<String> = None;
-        let mut last_code: &'static str = "unknown";
-        let total_groups = groups.len();
-        for (idx, endpoints) in groups.into_iter().enumerate() {
-            let updater = match build_updater(&app, endpoints) {
-                Ok(u) => u,
-                Err(e) => {
-                    last_message = Some(e);
-                    last_code = "config";
-                    continue;
-                }
-            };
-
-            match retry_with_backoff(2, "检查更新", is_retryable_check_error, || {
-                updater.check()
-            })
-            .await
-            {
-                Ok(Some(u)) => {
-                    let date_str = u.date.map(|d| d.to_string());
-                    let current_ver = u.current_version.clone();
-                    let _ = app.emit(
-                        "update:available",
-                        serde_json::json!({
-                            "version": u.version,
-                            "body": u.body,
-                            "date": date_str,
-                            "currentVersion": current_ver,
-                        }),
-                    );
-                    return;
-                }
-                Ok(None) => {
-                    // None = 这个源明确报告没有更新。**不在这里 return**：
-                    // 多源场景下（如 Gitee 镜像同步延迟或路径指错），第一个源的
-                    // None 会把后续源上真正可用的更新静默吞掉——用户看到"已是最新"，
-                    // 日志里却毫无痕迹。改为记录并继续问后续源；全部问完仍无更新
-                    // 才在循环外发 uptodate。单源场景（默认）行为不变。
-                    log::info!("[Update] 候选源 {}/{} 报告已是最新", idx + 1, total_groups);
-                    continue;
-                }
-                Err(e) => {
-                    last_code = classify_update_error(&e);
-                    last_message = Some(format!("检查更新失败: {e}"));
-                    continue;
-                }
-            }
-        }
-
-        // 全部候选问完：无任何错误 ⇒ 确实没有更新；有错误 ⇒ 如实报错
-        // （None 不是失败，不能拿 None 掩盖真的失败）。
-        match last_message {
-            None => {
-                let _ = app.emit("update:uptodate", ());
-            }
-            Some(msg) => {
-                let _ = app.emit(
-                    "update:error",
-                    serde_json::json!({
-                        "message": format!("全部更新源均检查失败（已依次尝试）: {msg}"),
-                        "code": last_code
-                    }),
-                );
-            }
-        }
-    });
+    launch(app, None);
 }
 
 #[cfg(test)]
@@ -553,6 +470,14 @@ mod tests {
 
     /// 源上找不到 manifest（Gitee releases 分支失效时的真实形态）不该重试：
     /// 重试只会让用户多等一轮 1s+2s 退避。
+    #[test]
+    fn checking_and_installing_cannot_overlap() {
+        let guard = SingleFlight::acquire(&RUNNING).unwrap();
+        assert!(SingleFlight::acquire(&RUNNING).is_none());
+        drop(guard);
+        assert!(SingleFlight::acquire(&RUNNING).is_some());
+    }
+
     #[test]
     fn manifest_missing_is_not_retryable() {
         assert!(!is_retryable_check_error(&UpdaterError::ReleaseNotFound));

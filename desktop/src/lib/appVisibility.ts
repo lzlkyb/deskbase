@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useViewActive } from "./viewActivity";
@@ -82,13 +83,25 @@ export function initAppVisibility(): () => void {
   let disposed = false;
   // 非 Tauri 环境（如浏览器里跑 vite dev）listen 会失败，忽略即可，
   // 此时仅靠 visibilitychange 工作。
+  let received = false;
   listen<boolean>("app:visibility", (event) => {
+    if (disposed) return;
+    received = true;
     hiddenByHost = !event.payload;
     recompute();
   })
     .then((fn) => {
       if (disposed) fn();
-      else unlisten = fn;
+      else {
+        unlisten = fn;
+        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+          void invoke<boolean>("app_hidden").then((value) => {
+            if (disposed || received) return;
+            hiddenByHost = value;
+            recompute();
+          }).catch(() => {});
+        }
+      }
     })
     .catch(() => {});
 

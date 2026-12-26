@@ -26,6 +26,11 @@ tauri-plugin-autostart = "2"
 tauri-plugin-updater = "2"
 # 更新源 env 覆盖（APP_UPDATE_ENDPOINT）构造 Url 用，与插件共用同一份 url 2.x
 url = "2"
+regex = "1"
+futures-util = "0.3"
+base64 = "0.22"
+minisign-verify = "0.2"
+semver = "1"
 tauri-plugin-process = "2"
 tauri-plugin-notification = { version = "2", optional = true }
 tauri-plugin-opener = "2"
@@ -47,18 +52,25 @@ env_logger = "0.11"
 # 托盘图标代码绘制（PNG 解码 + 缩放 + 状态圆点）
 png = "0.17"
 
-# Windows 专属：DWM 圆角（Win11 窗口装饰）
+[target.'cfg(target_os = "macos")'.dependencies]
+# AppKit 全屏完成通知用于给关闭/最小化排序。复用 Tauri 已锁定的 objc2 依赖。
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSButton", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSNotification", "NSOperation", "NSString", "NSUserDefaults", "NSGeometry", "NSProcessInfo", "block2"] }
+
+# Windows 的 DWM 圆角、WebView2 故障监听和桌面快捷方式。
 [target.'cfg(windows)'.dependencies]
+tempfile = "3"
+webview2-com = "0.38"
 windows = { version = "0.56", features = [
-  "Win32_Foundation",
+  "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell",
   "Win32_Graphics_Dwm",
 ] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
-# 仅为测试构造 UpdaterError::Semver 变体（插件错误的确定性分类断言）。
-# updater 插件已传递依赖 semver 1.x，这里不增加实际编译量。
-semver = "1"
 
 [profile.release]
 # codegen-units 用默认 16 而不是 1：跨单元优化已由 lto = "thin" 提供，

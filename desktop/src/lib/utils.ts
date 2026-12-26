@@ -1,3 +1,4 @@
+import { APP_SLUG } from "./about";
 /**
  * 多个组件共用的纯函数集中于此（规则 11）。
  */
@@ -85,7 +86,7 @@ export function shortDateKey(date: string): string {
 
 /* ─── 更新历史「已读」状态（localStorage，纯函数，规则 11）─── */
 
-const CHANGELOG_LAST_SEEN_KEY = "shell_changelog_last_seen";
+const CHANGELOG_LAST_SEEN_KEY = APP_SLUG + ".changelog.last-seen";
 
 /** 读取用户上次看到的版本（未看过返回 null）。 */
 export function getLastSeenVersion(): string | null {

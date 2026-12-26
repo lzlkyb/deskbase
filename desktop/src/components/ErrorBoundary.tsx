@@ -1,3 +1,4 @@
+import { reportUiError } from "../lib/uiErrorReport";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Icon } from "./ui/icon";
 import { Button } from "./ui/button";
@@ -25,6 +26,7 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
+    reportUiError("react", error, info.componentStack ?? undefined);
     console.error("[ErrorBoundary]", error, info);
   }
 

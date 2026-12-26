@@ -14,28 +14,18 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// 应用配置。字段即「跨重启需要记住的设置」；一次性状态不要放这里。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// 关窗时释放界面内存（销毁 webview 进程组，实测省约 80MB 专用工作集；
-    /// 代价是重开窗口要重新加载前端 1~2 秒）。由托盘/双击图标重建窗口。
-    #[serde(default = "default_true")]
+    /// 默认隐藏以保留页面。开启后销毁窗口，重新打开时由托盘或单实例回调重建。
+    #[serde(
+        default,
+        rename = "releaseWebviewOnClose",
+        alias = "release_webview_on_close"
+    )]
     pub release_webview_on_close: bool,
     /// 开机自启（与 tauri-plugin-autostart 同步的镜像值，供前端读取）。
-    #[serde(default)]
+    #[serde(default, rename = "autostartEnabled", alias = "autostart_enabled")]
     pub autostart_enabled: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            release_webview_on_close: true,
-            autostart_enabled: false,
-        }
-    }
 }
 
 /// 配置文件路径：`{config_dir}/config.json`。
@@ -90,4 +80,23 @@ pub fn save_config(config_dir: &std::path::Path, cfg: &AppConfig) -> Result<(), 
         return Err(format!("替换配置失败: {e}"));
     }
     Ok(())
+}
+
+#[test]
+fn old_config_survives_and_ipc_roundtrips() {
+    let empty: AppConfig = serde_json::from_str("{}").unwrap();
+    assert!(!empty.release_webview_on_close && !AppConfig::default().release_webview_on_close);
+    let old: AppConfig =
+        serde_json::from_str(r#"{"release_webview_on_close":true,"autostart_enabled":true}"#)
+            .unwrap();
+    let json = serde_json::to_value(old).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"releaseWebviewOnClose":true,"autostartEnabled":true})
+    );
+    assert!(
+        serde_json::from_value::<AppConfig>(json)
+            .unwrap()
+            .release_webview_on_close
+    );
 }

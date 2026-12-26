@@ -28,7 +28,7 @@ export type ChangeCategory = "feat" | "improve" | "fix" | "sec";
 export const APP_SLUG = APP_INFO.name
   .toLowerCase()
   .replace(/[^a-z0-9]+/g, "-")
-  .replace(/^-+|-+$/g, "");
+  .replace(/^-+|-+$/g, "") || encodeURIComponent(APP_INFO.name);
 
 export const CATEGORY_LABELS: Record<ChangeCategory, string> = {
   feat: "新增",
